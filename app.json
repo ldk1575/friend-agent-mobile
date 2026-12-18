@@ -25,7 +25,23 @@
     },
     "plugins": [
       "expo-router",
-      "expo-status-bar"
+      "expo-status-bar",
+      [
+        "expo-camera",
+        {
+          "cameraPermission": "일정표를 찍어 사진 속 글자로 약속을 만들 때 카메라를 씁니다.",
+          "microphonePermission": false,
+          "recordAudioAndroid": false
+        }
+      ],
+      [
+        "expo-image-picker",
+        {
+          "photosPermission": "사진첩의 일정표 사진에서 글자를 읽어 약속을 만들 때 사진을 씁니다.",
+          "cameraPermission": "일정표를 찍어 사진 속 글자로 약속을 만들 때 카메라를 씁니다.",
+          "microphonePermission": false
+        }
+      ]
     ],
     "scheme": "harufriend",
     "experiments": {

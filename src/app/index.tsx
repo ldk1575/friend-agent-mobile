@@ -1,7 +1,9 @@
 // 대화 화면. 캐릭터가 없으면 캐릭터 화면으로 보낸다(백엔드도 캐릭터가 있어야 대화 기록을 돌려준다).
-import { Link, Redirect, Stack } from 'expo-router';
-import { useEffect, useRef, useState, type ComponentRef } from 'react';
+import * as ImagePicker from 'expo-image-picker';
+import { Link, Redirect, Stack, router, useFocusEffect } from 'expo-router';
+import { useCallback, useEffect, useRef, useState, type ComponentRef } from 'react';
 import {
+  Alert,
   KeyboardAvoidingView,
   Platform,
   Pressable,
@@ -14,23 +16,28 @@ import {
 import { SafeAreaView } from 'react-native-safe-area-context';
 
 import { ErrorView, Loading } from '@/components/StatusView';
-import { api, streamChat, type Character, type Message } from '@/lib/api';
+import { api, ocrPhoto, streamChat, type Character, type Message } from '@/lib/api';
+import { prepareForOcr, takePendingPhoto } from '@/lib/photo';
 import { useSession } from '@/lib/session';
+
+// 웹 화면(static/index.html)과 같은 안내 문장. 읽은 글 앞에 붙여 입력창에 넣고, 사용자가 확인 · 수정한 뒤 보낸다.
+const OCR_PROMPT = '사진에서 읽은 글이야. 여기 있는 일정 중에 알려 줘야 할 게 있으면 약속으로 저장해 줘.';
 
 export default function ChatScreen() {
   const session = useSession();
   if (session.status === 'loading') return <Loading />;
   if (session.status === 'error') return <ErrorView message={session.message} retry={session.retry} />;
   if (!session.me.has_character) return <Redirect href="/character" />;
-  return <Chat />;
+  return <Chat ocrEnabled={session.config.ocr_enabled === true} />;
 }
 
-function Chat() {
+function Chat({ ocrEnabled }: { ocrEnabled: boolean }) {
   const [character, setCharacter] = useState<Character | null>(null);
   const [messages, setMessages] = useState<Message[]>([]);
   const [input, setInput] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [reading, setReading] = useState(false);
   const scroll = useRef<ComponentRef<typeof ScrollView>>(null);
 
   useEffect(() => {
@@ -57,6 +64,65 @@ function Chat() {
       return next;
     });
 
+  // 답 말풍선 아래에 붙일 메모. 보낼 때 빈 답 말풍선을 먼저 만들어 두므로 reminder(답보다 먼저)와 memory(답 뒤)가 같은 말풍선에 붙는다
+  const addNotesToLast = (notes: string[]) =>
+    setMessages((prev) => {
+      if (notes.length === 0) return prev;
+      const next = prev.slice();
+      const last = next[next.length - 1];
+      next[next.length - 1] = { ...last, notes: [...(last.notes ?? []), ...notes] };
+      return next;
+    });
+
+  // 사진(base64)을 백엔드 OCR 로 읽어 안내 문장과 함께 입력창에 넣는다. 잘못 읽은 날짜가 그대로 약속이 되지 않게 바로 보내지 않는다.
+  const readPhoto = useCallback(async (base64: string) => {
+    setReading(true);
+    setError(null);
+    try {
+      const text = await ocrPhoto(base64);
+      if (!text) {
+        setError('사진에서 글자를 찾지 못했어요. 밝은 곳에서 글자가 화면을 채우게 다시 찍어 주세요.');
+        return;
+      }
+      setInput(`${OCR_PROMPT}\n${text}`);
+    } catch (e) {
+      setError(String((e as Error).message ?? e));
+    } finally {
+      setReading(false);
+    }
+  }, []);
+
+  // 카메라 화면에서 찍고 돌아오면 넘겨받은 사진을 읽는다
+  useFocusEffect(
+    useCallback(() => {
+      const photo = takePendingPhoto();
+      if (photo) readPhoto(photo);
+    }, [readPhoto]),
+  );
+
+  const pickFromLibrary = async () => {
+    try {
+      // 5MB 제한 때문에 화질을 낮추고, 파일 주소 대신 base64 로 받는다
+      const result = await ImagePicker.launchImageLibraryAsync({ mediaTypes: ['images'], quality: 0.5, base64: true });
+      if (result.canceled) return;
+      const base64 = result.assets[0]?.base64;
+      if (!base64) {
+        setError('사진을 읽지 못했어요. 다른 사진을 골라 주세요.');
+        return;
+      }
+      await readPhoto(await prepareForOcr(base64));
+    } catch (e) {
+      setError(String((e as Error).message ?? e));
+    }
+  };
+
+  const choosePhoto = () =>
+    Alert.alert('사진으로 약속 만들기', '일정표 사진을 어디서 가져올까요?', [
+      { text: '사진첩에서 고르기', onPress: pickFromLibrary },
+      { text: '카메라로 찍기', onPress: () => router.push('/camera') },
+      { text: '취소', style: 'cancel' },
+    ]);
+
   const send = async () => {
     const text = input.trim();
     if (!text || busy) return;
@@ -68,6 +134,10 @@ function Chat() {
       await streamChat(text, (event) => {
         if (event.type === 'delta') appendToLast(String(event.text));
         if (event.type === 'error') setError(String(event.message));
+        if (event.type === 'reminder' && event.summary) addNotesToLast([`⏰ ${String(event.summary)}`]);
+        if (event.type === 'memory' && Array.isArray(event.added)) {
+          addNotesToLast((event.added as unknown[]).map((text) => `🧠 기억했어요: ${String(text)}`));
+        }
       });
     } catch (e) {
       setError(String((e as Error).message ?? e));
@@ -99,21 +169,38 @@ function Chat() {
         >
           {messages.length === 0 ? <Text style={styles.empty}>첫 메시지를 보내 보세요.</Text> : null}
           {messages.map((m, i) => (
-            <View key={m.id ?? `local-${i}`} style={[styles.bubble, m.role === 'user' ? styles.mine : styles.theirs]}>
-              <Text style={m.role === 'user' ? styles.mineText : styles.theirsText}>{m.content || '…'}</Text>
+            <View key={m.id ?? `local-${i}`} style={m.role === 'user' ? styles.rowMine : styles.rowTheirs}>
+              <View style={[styles.bubble, m.role === 'user' ? styles.mine : styles.theirs]}>
+                <Text style={m.role === 'user' ? styles.mineText : styles.theirsText}>{m.content || '…'}</Text>
+              </View>
+              {m.notes?.map((note, j) => (
+                <Text key={j} style={styles.note}>
+                  {note}
+                </Text>
+              ))}
             </View>
           ))}
           {error ? <Text style={styles.error}>{error}</Text> : null}
         </ScrollView>
+        {reading ? <Text style={styles.reading}>사진 속 글자를 읽는 중이에요…</Text> : null}
         <View style={styles.inputRow}>
+          {ocrEnabled ? (
+            <Pressable
+              style={[styles.photo, (busy || reading) && styles.sendOff]}
+              onPress={choosePhoto}
+              disabled={busy || reading}
+              accessibilityLabel="사진으로 약속 만들기"
+            >
+              <Text style={styles.photoText}>📷</Text>
+            </Pressable>
+          ) : null}
           <TextInput
             style={styles.input}
+            multiline
             value={input}
             onChangeText={setInput}
             placeholder="메시지 보내기"
-            editable={!busy}
-            onSubmitEditing={send}
-            returnKeyType="send"
+            editable={!busy && !reading}
           />
           <Pressable style={[styles.send, (busy || !input.trim()) && styles.sendOff]} onPress={send} disabled={busy}>
             <Text style={styles.sendText}>{busy ? '…' : '보내기'}</Text>
@@ -133,16 +220,22 @@ const styles = StyleSheet.create({
   headerTitle: { flex: 1, textAlign: 'center', fontSize: 17, fontWeight: '600', color: '#1F2430' },
   list: { padding: 16, gap: 8 },
   empty: { textAlign: 'center', color: '#5B6270', marginTop: 24 },
-  bubble: { maxWidth: '82%', paddingHorizontal: 12, paddingVertical: 9, borderRadius: 14 },
-  mine: { alignSelf: 'flex-end', backgroundColor: '#F7585C' },
-  theirs: { alignSelf: 'flex-start', backgroundColor: '#fff', borderWidth: 1, borderColor: '#E6E8EC' },
+  rowMine: { alignSelf: 'flex-end', alignItems: 'flex-end', maxWidth: '82%', gap: 3 },
+  rowTheirs: { alignSelf: 'flex-start', alignItems: 'flex-start', maxWidth: '82%', gap: 3 },
+  bubble: { paddingHorizontal: 12, paddingVertical: 9, borderRadius: 14 },
+  mine: { backgroundColor: '#F7585C' },
+  theirs: { backgroundColor: '#fff', borderWidth: 1, borderColor: '#E6E8EC' },
+  note: { color: '#8A909C', fontSize: 12, paddingHorizontal: 4 },
   mineText: { color: '#fff', fontSize: 15 },
   theirsText: { color: '#1F2430', fontSize: 15 },
   error: { color: '#D93D42', fontSize: 13, marginTop: 8 },
   inputRow: { flexDirection: 'row', gap: 8, padding: 10, borderTopWidth: 1, borderColor: '#E6E8EC', backgroundColor: '#fff' },
-  input: { flex: 1, borderWidth: 1, borderColor: '#E6E8EC', borderRadius: 10, paddingHorizontal: 12, paddingVertical: 9, fontSize: 15 },
+  input: { flex: 1, maxHeight: 120, borderWidth: 1, borderColor: '#E6E8EC', borderRadius: 10, paddingHorizontal: 12, paddingVertical: 9, fontSize: 15 },
   send: { backgroundColor: '#F7585C', borderRadius: 10, paddingHorizontal: 14, justifyContent: 'center' },
   sendOff: { opacity: 0.5 },
+  photo: { borderWidth: 1, borderColor: '#E6E8EC', borderRadius: 10, paddingHorizontal: 10, justifyContent: 'center' },
+  photoText: { fontSize: 20 },
+  reading: { color: '#5B6270', fontSize: 13, paddingHorizontal: 14, paddingVertical: 6, backgroundColor: '#fff' },
   sendText: { color: '#fff', fontWeight: '700' },
   headerLink: { color: '#D93D42', fontWeight: '700', fontSize: 15, paddingHorizontal: 8 },
 });
